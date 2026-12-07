@@ -90,7 +90,6 @@ jobs:
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-opencl-icd
             mingw-w64-x86_64-opencl-headers
-            mingw-w64-x86_64-tools
       - name: Put the MinGW toolchain on PATH
         run: echo "D:/a/_temp/msys64/mingw64/bin" >> "$GITHUB_PATH"
       - name: Python import library for MinGW
@@ -99,7 +98,10 @@ jobs:
           PYTHON_VER=$(python -c "import sys; print(f'{sys.version_info.major}{sys.version_info.minor}')")
           DLL_PATH="${PYTHON_DIR}/python${PYTHON_VER}.dll"
           [ -f "$DLL_PATH" ] || DLL_PATH="/c/Windows/System32/python${PYTHON_VER}.dll"
-          gendef.exe "$DLL_PATH"
+          # the .def from the DLL's export table (MSYS2 no longer ships gendef; objdump
+          # comes with the gcc toolchain's binutils)
+          { echo "EXPORTS"; objdump -p "$DLL_PATH" | sed -n '/Ordinal\/Name Pointer/,/^$/{s/^\s*\[ *[0-9]*\] //p}'; } > "python${PYTHON_VER}.def"
+          echo "$(($(wc -l < "python${PYTHON_VER}.def") - 1)) exports"
           dlltool.exe --dllname "python${PYTHON_VER}.dll" --def "python${PYTHON_VER}.def" --output-lib "libpython${PYTHON_VER}.a"
           cp "libpython${PYTHON_VER}.a" "${PYTHON_DIR}/libs/"
       - name: Build the wheel
