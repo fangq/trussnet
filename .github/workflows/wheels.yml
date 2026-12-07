@@ -94,16 +94,12 @@ jobs:
         run: echo "D:/a/_temp/msys64/mingw64/bin" >> "$GITHUB_PATH"
       - name: Python import library for MinGW
         run: |
+          # GNU ld reads the MSVC import library python3XX.lib that Python ships; the
+          # copy under the MinGW name is the one CMake finds (MSYS2 no longer ships gendef)
           PYTHON_DIR=$(dirname "$(which python)")
           PYTHON_VER=$(python -c "import sys; print(f'{sys.version_info.major}{sys.version_info.minor}')")
-          DLL_PATH="${PYTHON_DIR}/python${PYTHON_VER}.dll"
-          [ -f "$DLL_PATH" ] || DLL_PATH="/c/Windows/System32/python${PYTHON_VER}.dll"
-          # the .def from the DLL's export table (MSYS2 no longer ships gendef; objdump
-          # comes with the gcc toolchain's binutils)
-          { echo "EXPORTS"; objdump -p "$DLL_PATH" | sed -n '/Ordinal\/Name Pointer/,/^$/{s/^\s*\[ *[0-9]*\] //p}'; } > "python${PYTHON_VER}.def"
-          echo "$(($(wc -l < "python${PYTHON_VER}.def") - 1)) exports"
-          dlltool.exe --dllname "python${PYTHON_VER}.dll" --def "python${PYTHON_VER}.def" --output-lib "libpython${PYTHON_VER}.a"
-          cp "libpython${PYTHON_VER}.a" "${PYTHON_DIR}/libs/"
+          cp "${PYTHON_DIR}/libs/python${PYTHON_VER}.lib" "${PYTHON_DIR}/libs/libpython${PYTHON_VER}.a"
+          ls -l "${PYTHON_DIR}/libs"
       - name: Build the wheel
         env:
           CMAKE_GENERATOR: Ninja
@@ -128,6 +124,18 @@ jobs:
           for f in whl_x/v2mesh/*.pyd whl_x/v2mesh/*.dll; do
             echo "$f:"; objdump -p "$f" | grep -i "DLL Name" || true
           done
+      - name: Diagnose a failed link
+        if: failure()
+        run: |
+          # rerun the module's link with the linker's own output (ld exited without a message)
+          B=$(dirname "$(find pyv2mesh/build -name build.ninja | head -1)")
+          echo "build dir: $B"
+          ninja -C "$B" -t commands _v2mesh | tail -1 > link_cmd.txt
+          sed -e 's/^.*cd \. && //' -e 's/ && C:\\Windows\\system32\\cmd\.exe \/C "cd \/D.*$//' link_cmd.txt > link.bat
+          sed -i 's/g++\.exe /g++.exe -v -Wl,--verbose -Wl,-t /' link.bat
+          cat link.bat
+          (cd "$B" && cmd //c "$GITHUB_WORKSPACE\\link.bat") > link.log 2>&1 || echo "link exit: $?"
+          grep -vE '^\s*(\*|/\*|[A-Z_]+ *=|\.|\{|\}|PROVIDE|KEEP|SORT)' link.log | tail -80
       - name: Test the installed wheel
         env:
           V2M_TEST_INSTALLED: 1
