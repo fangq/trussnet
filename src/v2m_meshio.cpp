@@ -25,15 +25,13 @@
 #include "v2m_log.h"
 #include "v2m_plc.h"
 #include "v2m_step.h"
-#include "zlibmt.h"
-
-#include "nlohmann/json.hpp"
+#include "jdai_opt.h"   // jdai: JSON / BJData and the JData annotations, decoded
 
 namespace tn {
 
 namespace {
 
-using json = nlohmann::json;
+using neurojson::jdata;
 
 std::string lower_ext(const std::string& path) {
     const size_t d = path.find_last_of('.');
@@ -76,17 +74,38 @@ struct Arr {
     }
 };
 
-void flatten(const json& j, Arr& a, size_t depth) {
-    if (j.is_array()) {
+// the elements of an N-D array, row-major, as doubles (the real parts of complex ones)
+void nd_values(const jdai::NDArray& nd, std::vector<double>& v) {
+    const jdai::NDArray a = nd.to_order(jdai::Order::RowMajor);
+    const size_t n = static_cast<size_t>(a.numel()), at = v.size();
+    v.resize(at + n);
+
+    for (size_t i = 0; i < n; ++i) {
+        v[at + i] = a.complex ? a.get(2 * i) : a.get(i);
+    }
+}
+
+void flatten(const jdata& j, Arr& a, size_t depth) {
+    if (j.is_ndarray()) {   // (a typed row of a list, or a whole N-D array)
+        const jdai::NDArray& nd = j.nd();
+
+        if (a.shape.size() <= depth) {
+            for (std::uint64_t d : nd.dims) {
+                a.shape.push_back(static_cast<int64_t>(d));
+            }
+        }
+
+        nd_values(nd, a.v);
+    } else if (j.is_array()) {
         if (a.shape.size() <= depth) {
             a.shape.push_back(static_cast<int64_t>(j.size()));
         }
 
-        for (const json& e : j) {
+        for (const jdata& e : j) {
             flatten(e, a, depth + 1);
         }
-    } else if (j.is_number() || j.is_boolean()) {
-        a.v.push_back(j.get<double>());
+    } else if (j.is_number() || j.is_bool()) {
+        a.v.push_back(j.as_double());
     } else if (j.is_null()) {
         a.v.push_back(NAN);
     } else {
@@ -94,141 +113,25 @@ void flatten(const json& j, Arr& a, size_t depth) {
     }
 }
 
-template <typename T>
-void cast_into(const uint8_t* p, size_t n, std::vector<double>& v) {
-    v.resize(n);
-
-    for (size_t i = 0; i < n; ++i) {
-        T x;
-        std::memcpy(&x, p + i * sizeof(T), sizeof(T));
-        v[i] = static_cast<double>(x);
-    }
-}
-
-size_t type_size(const std::string& ty) {
-    if (ty == "double" || ty == "int64" || ty == "uint64") {
-        return 8;
-    }
-
-    if (ty == "single" || ty == "int32" || ty == "uint32") {
-        return 4;
-    }
-
-    if (ty == "int16" || ty == "uint16") {
-        return 2;
-    }
-
-    if (ty == "int8" || ty == "uint8" || ty == "logical") {
-        return 1;
-    }
-
-    throw std::runtime_error("JData: unsupported _ArrayType_ " + ty);
-}
-
-// n values of type `ty` from raw little-endian bytes
-void typed(const std::vector<uint8_t>& raw, size_t n, const std::string& ty, std::vector<double>& v) {
-    if (raw.size() < n * type_size(ty)) {
-        throw std::runtime_error("JData: array data shorter than its _ArraySize_");
-    }
-
-    const uint8_t* p = raw.data();
-
-    if (ty == "double") {
-        cast_into<double>(p, n, v);
-    } else if (ty == "single") {
-        cast_into<float>(p, n, v);
-    } else if (ty == "int32") {
-        cast_into<int32_t>(p, n, v);
-    } else if (ty == "uint32") {
-        cast_into<uint32_t>(p, n, v);
-    } else if (ty == "int16") {
-        cast_into<int16_t>(p, n, v);
-    } else if (ty == "uint16") {
-        cast_into<uint16_t>(p, n, v);
-    } else if (ty == "int8") {
-        cast_into<int8_t>(p, n, v);
-    } else if (ty == "int64") {
-        cast_into<int64_t>(p, n, v);
-    } else if (ty == "uint64") {
-        cast_into<uint64_t>(p, n, v);
-    } else {
-        cast_into<uint8_t>(p, n, v);
-    }
-}
-
-// JData annotated array (_ArrayType_ / _ArraySize_ / _ArrayData_ or
-// _ArrayZipData_), or a plain (nested) JSON array. Row-major (JData's default).
-Arr decode(const json& j) {
+// A numeric array as jdai decoded it -- an N-D array (from a JData annotated array, of
+// any codec, byte-shuffled or chunked, or a BJData typed array) -- or a plain (nested)
+// list. Row-major (JData's default).
+Arr decode(const jdata& j) {
     Arr a;
 
-    if (j.is_array()) {
-        flatten(j, a, 0);
-
-        if (a.shape.size() == 1 && !a.v.empty() && a.v.size() != static_cast<size_t>(a.shape[0])) {
-            throw std::runtime_error("JData: ragged array");
-        }
-
-        return a;
-    }
-
-    if (!j.is_object() || !j.contains("_ArrayType_") || !j.contains("_ArraySize_")) {
+    if (!j.is_ndarray() && !j.is_array()) {
         throw std::runtime_error("JData: not an array");
     }
 
-    const std::string ty = j["_ArrayType_"].get<std::string>();
-
-    for (const json& s : j["_ArraySize_"]) {
-        a.shape.push_back(s.get<int64_t>());
-    }
-
+    flatten(j, a, 0);
     size_t n = 1;
 
-    for (int64_t s : a.shape) {
-        n *= static_cast<size_t>(s);
-    }
-
-    if (j.contains("_ArrayData_")) {
-        const json& d = j["_ArrayData_"];
-
-        if (d.is_binary()) {
-            typed(std::vector<uint8_t>(d.get_binary().begin(), d.get_binary().end()), n, ty, a.v);
-        } else {
-            Arr f;
-            flatten(d, f, 0);
-            a.v = f.v;
-        }
-    } else if (j.contains("_ArrayZipData_")) {
-        const std::string zt = j.value("_ArrayZipType_", std::string("zlib"));
-        if (zt != "zlib" && zt != "gzip") {
-            throw std::runtime_error("JData: unsupported _ArrayZipType_ " + zt);
-        }
-
-        const json& z = j["_ArrayZipData_"];
-        std::vector<uint8_t> comp;
-
-        if (z.is_binary()) {
-            comp.assign(z.get_binary().begin(), z.get_binary().end());
-        } else if (z.is_string()) {
-            const std::string& s = z.get_ref<const std::string&>();
-            comp = zlibmt::base64_decode(s.data(), s.size());
-        } else if (z.is_array()) {   // BJData's optimized uint8 container comes back as numbers
-            comp.reserve(z.size());
-
-            for (const json& e : z) {
-                comp.push_back(static_cast<uint8_t>(e.get<int>()));
-            }
-        } else {
-            throw std::runtime_error("JData: _ArrayZipData_ of an unexpected type");
-        }
-
-        typed(zt == "gzip" ? zlibmt::gzip_decompress(comp.data(), comp.size())
-                           : zlibmt::zlib_decompress(comp.data(), comp.size()), n, ty, a.v);
-    } else {
-        throw std::runtime_error("JData: an array with no _ArrayData_ / _ArrayZipData_");
+    for (int64_t d : a.shape) {
+        n *= static_cast<size_t>(d);
     }
 
     if (a.v.size() != n) {
-        throw std::runtime_error("JData: data does not match _ArraySize_");
+        throw std::runtime_error("JData: ragged array");
     }
 
     return a;
@@ -247,13 +150,13 @@ Arr as_matrix(Arr a) {
 // form (iso2mesh's savebmsh: MeshVertex3, MeshTri3, MeshTet4) {"Data": [m, k],
 // "Properties": {"Value": [m]}}, the per-element value -- the label -- appended
 // as a column when `values` (not for the nodes: a scalar there, not a label)
-Arr element_array(const json& j, bool values) {
+Arr element_array(const jdata& j, bool values) {
     if (!j.is_object() || !j.contains("Data")) {
         return as_matrix(decode(j));
     }
 
     Arr a = as_matrix(decode(j["Data"]));
-    const json* p = j.contains("Properties") && j["Properties"].is_object() ? &j["Properties"] : nullptr;
+    const jdata* p = j.contains("Properties") && j["Properties"].is_object() ? &j["Properties"] : nullptr;
 
     if (values && p && p->contains("Value")) {
         const Arr v = as_matrix(decode((*p)["Value"]));
@@ -276,7 +179,7 @@ Arr element_array(const json& j, bool values) {
 }
 
 // the first of `keys` j has, or nullptr
-const json* first_of(const json& j, std::initializer_list<const char*> keys) {
+const jdata* first_of(const jdata& j, std::initializer_list<const char*> keys) {
     for (const char* k : keys)
         if (j.contains(k)) {
             return &j[k];
@@ -322,14 +225,27 @@ void triangles_from(const Arr& a, Mesh& m, bool quads_ok) {
 }
 
 Mesh read_jmesh(const std::string& path, bool binary) {
-    const std::vector<uint8_t> b = read_bytes(path);
-    json root = binary ? json::from_bjdata(b) : json::parse(b.begin(), b.end());
+    jdai::LoadOptions lo;
+    lo.format = binary ? jdai::Format::BJData : jdai::Format::JSON;
+    lo.json.numeric_arrays = true;   // (nested numeric lists: N-D arrays, as annotated ones decode)
+    jdopt::apply_threads();
+    jdata root;
+
+    try {
+        root = jdai::load(path, lo);
+    } catch (const std::exception& e) {
+        throw std::runtime_error(path + ": " + e.what());
+    }
 
     // a mesh may sit at the root or under one key (write_jmesh_shells): the
     // first object that has a MeshNode (or, as the JMesh specification also
     // names it, MeshVertex3)
-    const json* doc = &root;
-    auto has_nodes = [](const json& j) {
+    const jdata* doc = &root;
+    auto has_nodes = [](const jdata& j) {
+        if (!j.is_object()) {
+            return false;
+        }
+
         return j.contains("MeshNode") || j.contains("MeshVertex3");
     };
 
@@ -370,7 +286,7 @@ Mesh read_jmesh(const std::string& path, bool binary) {
         }
     }
 
-    if (const json* je = first_of(*doc, { "MeshElem", "MeshTet4" })) {
+    if (const jdata* je = first_of(*doc, { "MeshElem", "MeshTet4" })) {
         const Arr el = element_array(*je, true);
 
         if (el.cols() < 4) {
@@ -386,7 +302,7 @@ Mesh read_jmesh(const std::string& path, bool binary) {
         }
     }
 
-    if (const json* jt = first_of(*doc, { "MeshTri", "MeshTri3" })) {
+    if (const jdata* jt = first_of(*doc, { "MeshTri", "MeshTri3" })) {
         triangles_from(element_array(*jt, true), m, false);
     } else if (doc->contains("MeshSurf")) {
         triangles_from(as_matrix(decode((*doc)["MeshSurf"])), m, true);

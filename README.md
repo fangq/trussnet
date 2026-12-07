@@ -557,6 +557,7 @@ v2mesh (-i volume | --shape NAME [--dim N]) [options]
 |---|---|
 | `-i FILE` | input: `.nii`, `.nii.gz`, `.jnii`, `.bnii` (3-D, or 4-D probabilities) |
 | `-o FILE` | output: `.jmsh` (text) or `.bmsh` (binary) |
+| `--jdata 'key=val,...'` | the JData encoding of the output arrays: `zip=` (zlib, gzip, lz4, lz4hc, slabelac, labelac, base64, none; default zlib at level 1, and slabelac for the `--dump-grid` labels), `level=`, `thread=`, `chunk=` (`auto` or a tile shape such as `4096x3`; `auto` by default with slabelac / labelac, so their tiles decode in parallel; `0`: one stream), `index=1`, `const=1`, `shuffle=`, `min=` (default 64), `align=` |
 | `--mode M`, `--faces`, `--image FILE`, `--opt-rounds N`, `--cdt-fill H`, `--raster-voxel V` | the stage(s) to run and their options (see [Processing modes](#processing-modes)) |
 | `--manifold`, `--nest L1,L2,..` | no pinched edges in the region surfaces (see [Troubleshooting](#troubleshooting)) |
 | `--shape FILE.json`, `--shape-clip 0\|1` | shape constructs (see [Shape input](#shape-input)) |
@@ -725,8 +726,7 @@ texts.
 | What | Where | License |
 |---|---|---|
 | Exact Delaunay / constrained Delaunay tetrahedrization and geometric predicates, by **Diazzi, Panozzo, Vaxman and Attene** | `third_party/cdt/` | LGPL-3.0-or-later |
-| **nlohmann/json**, by Niels Lohmann | `third_party/nlohmann/` | MIT |
-| **mimamo**'s zlibmt and base64 (multithreaded zlib / gzip) | `third_party/mimamo/` | BSD-3-Clause |
+| **jdai** (JSON / BJData / JData; zlib, gzip, lz4, labelac and base64 codecs), one header, with Ryu, fast_float, DLPack and LZ4 inside | `third_party/jdai/` | BSD-3-Clause (Ryu, fast_float, DLPack: Apache-2.0; LZ4: BSD-2-Clause) |
 | NIfTI / JNIfTI readers and the SIAM class table, from **siamize** | `src/io/` | Apache-2.0 |
 | A quality test derived from **gQM3d** (Chen and Tan, NUS) | `src/v2m_opt.cpp` | BSD-3-Clause |
 | **pybind11** (in the Python module) | wheels | BSD-3-Clause |

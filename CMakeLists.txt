@@ -48,6 +48,9 @@ set(V2M_CORE_SOURCES
     src/io/nifti_io.cpp
     src/io/jnifti_io.cpp
     src/io/orient.cpp
+    # JSON / BJData / JData and the codecs: jdai, one header (BSD-3-Clause;
+    # tools/amalgamate.py --codecs lz4,labelac), compiled once
+    third_party/jdai/jdai_impl.cpp
 )
 
 add_library(v2m_core STATIC ${V2M_CORE_SOURCES})
@@ -56,11 +59,20 @@ set_target_properties(v2m_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(v2m_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/io
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mimamo)   # mmm_zlib.hpp + mmm_base64.hpp (zlibmt; src/io/zlibmt.h)
-# zlibmt: worker threads, and the system libz opened at run time (dlopen)
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party)   # jdai/jdai.hpp
+# jdai: worker threads. It is compiled with hidden visibility and its C functions are
+# not marked for export (JDAI_API=), so that the MEX file and the Python module do not
+# export jdai and clash with another jdai loaded in the same process
 find_package(Threads REQUIRED)
-target_link_libraries(v2m_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(v2m_core PUBLIC Threads::Threads)
+target_compile_definitions(v2m_core PUBLIC JDAI_API= LZ4LIB_VISIBILITY=)
+if(MSVC)
+    set_source_files_properties(third_party/jdai/jdai_impl.cpp PROPERTIES COMPILE_OPTIONS "/bigobj")
+elseif(MINGW)
+    set_source_files_properties(third_party/jdai/jdai_impl.cpp PROPERTIES COMPILE_OPTIONS "-Wa,-mbig-obj")
+else()
+    set_source_files_properties(third_party/jdai/jdai_impl.cpp PROPERTIES COMPILE_OPTIONS "-fvisibility=hidden")
+endif()
 
 if(MSVC)
     target_compile_options(v2m_core PUBLIC /O2 /W3)
@@ -229,7 +241,7 @@ if(V2M_BUILD_OCTAVE_MEX)
         if(OpenMP_CXX_FOUND)
             set(_oct_ldlibs "${_oct_ldlibs} -fopenmp")
         endif()
-        if(NOT WIN32)   # (zlibmt: threads, and dlopen of the system libz)
+        if(NOT WIN32)   # (jdai: threads)
             set(_oct_ldlibs "${_oct_ldlibs} -lpthread")
             if(CMAKE_DL_LIBS)
                 set(_oct_ldlibs "${_oct_ldlibs} -l${CMAKE_DL_LIBS}")

@@ -9,63 +9,44 @@
 
 #include <cstdint>
 #include <cstring>
-#include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
-#include "zlibmt.h"   // zlib (multithreaded) + base64: mimamo, via src/io/zlibmt.h
-
-#include "nlohmann/json.hpp"
+#include "jdai_opt.h"   // jdai (JSON / BJData / JData, codecs) and the --jdata settings
 
 namespace tn {
 
 namespace {
 
-using json = nlohmann::ordered_json;  // preserve key order in the emitted JSON
+using neurojson::jdata;
 
-// Build a JData-annotated numeric array object from raw, already-row-major
-// bytes. `shape` is in element units (e.g. {N, 3}); `total` element count is
-// prod(shape). Pipeline: raw -> zlib -> (base64 for text | BJData bytes for
-// binary). Mirrors siamize's jdata_annotated().
-json jdata_array(const uint8_t* bytes, size_t nbytes, const char* dtype,
-                 const std::vector<int64_t>& shape, bool binary) {
-    // zlib level 1, on every core (zlibmt): ~3x faster than the default level for
-    // a slightly larger file; still one standard zlib stream for every JData reader
-    // (ZLIBMT_LEVEL overrides)
-    std::vector<uint8_t> zlib = zlibmt::zlib_compress(bytes, nbytes, 1);
-
-    int64_t total = 1;
-
-    for (int64_t s : shape) {
-        total *= s;
-    }
-
-    json a = json::object();
-    a["_ArrayType_"]    = dtype;
-    a["_ArraySize_"]    = shape;
-    a["_ArrayZipType_"] = "zlib";
-    a["_ArrayZipSize_"] = json::array({ static_cast<int64_t>(1), total });
-
-    if (binary) {
-        a["_ArrayZipData_"] = json::binary(zlib);
-    } else {
-        a["_ArrayZipData_"] = zlibmt::base64_encode(zlib.data(), zlib.size());
-    }
-
-    return a;
+// An N-D array (row-major, shape in elements, e.g. {N, 3}) over the elements of v,
+// moved into the value (not copied); the writer annotates and compresses it as the
+// --jdata settings say (zlib, level 1, by default: ~3x faster than the default level
+// for a slightly larger file; one standard zlib stream for every JData reader)
+template <typename T>
+jdata nd_array(std::vector<T>&& v, const std::vector<int64_t>& shape) {
+    std::shared_ptr<std::vector<T> > keep = std::make_shared<std::vector<T> >(std::move(v));
+    return jdai::wrap(keep->data(), std::vector<std::uint64_t>(shape.begin(), shape.end()), jdai::Order::RowMajor, keep);
 }
 
-void write_bytes(const std::string& path, const uint8_t* data, size_t n) {
-    std::ofstream f(path, std::ios::binary);
+// the same over memory that outlives the write (the mesh's own arrays): not copied
+template <typename T>
+jdata nd_view(const std::vector<T>& v, const std::vector<int64_t>& shape) {
+    return jdai::wrap(const_cast<T*>(v.data()), std::vector<std::uint64_t>(shape.begin(), shape.end()));
+}
 
-    if (!f) {
-        throw std::runtime_error("cannot open for writing: " + path);
-    }
+// write the document: JSON text (.jmsh; payloads base64) or BJData (.bmsh), the
+// arrays annotated and compressed as the --jdata settings say (zlib, level 1)
+void write_root(const std::string& path, const jdata& root, bool binary) {
+    jdai::SaveOptions o = jdopt::save_options("zlib", 0, 1);
+    o.format = binary ? jdai::Format::BJData : jdai::Format::JSON;
 
-    f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n));
-
-    if (!f) {
-        throw std::runtime_error("write failed: " + path);
+    try {
+        jdai::save(path, root, o);
+    } catch (const std::exception& e) {
+        throw std::runtime_error("cannot write " + path + ": " + e.what());
     }
 }
 
@@ -75,20 +56,19 @@ void write_bytes(const std::string& path, const uint8_t* data, size_t n) {
 // surfaces) -- and the node attributes (NodeLabel / NodeType / NodePartner)
 // when tracked. Used both at the document root (single mesh) and nested under
 // a per-tissue key (shells).
-json mesh_to_json(const Mesh& mesh, bool binary) {
+jdata mesh_to_json(const Mesh& mesh) {
     const int64_t nnode = mesh.numNodes();
-    json obj = json::object();
+    jdata obj = jdata::object();
     const bool bare = nnode == 0 && !mesh.surfaces.empty();   // (named surfaces alone: no empty root mesh)
 
     // MeshNode: N x 3 float64, already row-major (x,y,z per node).
-    if (!bare) obj["MeshNode"] = jdata_array(
-                          reinterpret_cast<const uint8_t*>(mesh.nodes.data()),
-                          mesh.nodes.size() * sizeof(double),
-                          "double", { nnode, 3 }, binary);
+    if (!bare) {
+        obj["MeshNode"] = nd_view(mesh.nodes, { nnode, 3 });
+    }
 
-    auto int_array = [&](const std::vector<int32_t>& v, int64_t rows, int64_t cols) {
+    auto int_array = [&](std::vector<int32_t> v, int64_t rows, int64_t cols) {
         std::vector<int64_t> shape = cols == 1 ? std::vector<int64_t> { rows } : std::vector<int64_t> { rows, cols };
-        return jdata_array(reinterpret_cast<const uint8_t*>(v.data()), v.size() * sizeof(int32_t), "int32", shape, binary);
+        return nd_array(std::move(v), shape);
     };
 
     // Tetrahedra: MeshElem, M x 4 (1-based) + a per-tet tissue-label column -> M x 5.
@@ -105,7 +85,7 @@ json mesh_to_json(const Mesh& mesh, bool binary) {
                 mesh.tet_labels.empty() ? 1 : mesh.tet_labels[static_cast<size_t>(t)];
         }
 
-        obj["MeshElem"] = int_array(el, nt, 5);
+        obj["MeshElem"] = int_array(std::move(el), nt, 5);
     }
 
     // Triangles: MeshSurf (JMesh's flexible container, M x (K + P)), K = 3 node
@@ -127,7 +107,7 @@ json mesh_to_json(const Mesh& mesh, bool binary) {
             }
         }
 
-        obj["MeshSurf"] = int_array(tri, ntri, tcols);
+        obj["MeshSurf"] = int_array(std::move(tri), ntri, tcols);
     }
 
     // Quads: MeshSurf, M x (4 [+2]) int32, 1-based indices, optional material pair
@@ -148,7 +128,7 @@ json mesh_to_json(const Mesh& mesh, bool binary) {
             }
         }
 
-        obj["MeshSurf"] = int_array(surf, nquad, cols);
+        obj["MeshSurf"] = int_array(std::move(surf), nquad, cols);
     }
 
     if (!bare && static_cast<int64_t>(mesh.node_labels.size()) == nnode) {
@@ -166,7 +146,7 @@ json mesh_to_json(const Mesh& mesh, bool binary) {
     // the named surfaces, as JGIFTI's (neurojson.org/jgifti) multiple surfaces: GIFTIHeader,
     // and GIFTIData.<name> = {MeshVertex3: {_DataInfo_, Data, Properties}, MeshTri3: {Data}}
     if (!mesh.surfaces.empty()) {
-        json gd = json::object();
+        jdata gd = jdata::object();
 
         for (const Mesh::NamedSurface& ns : mesh.surfaces) {
             const int64_t nv = static_cast<int64_t>(ns.nodes.size() / 3), nf = static_cast<int64_t>(ns.tris.size() / 3);
@@ -176,27 +156,25 @@ json mesh_to_json(const Mesh& mesh, bool binary) {
                 ++v;
             }
 
-            json md = json::object(), props = json::object();
+            jdata md = jdata::object(), props = jdata::object();
 
             for (const auto& kv : ns.meta) {
                 md[kv.first] = kv.second;
             }
 
             for (const auto& kv : ns.values) {
-                props[kv.first] = jdata_array(reinterpret_cast<const uint8_t*>(kv.second.data()),
-                                              kv.second.size() * sizeof(double), "double", { nv }, binary);
+                props[kv.first] = nd_view(kv.second, { nv });
             }
 
-            json vert = json::object(), face = json::object();
-            vert["_DataInfo_"] = json{ { "MetaData", md } };
-            vert["Data"] = jdata_array(reinterpret_cast<const uint8_t*>(ns.nodes.data()), ns.nodes.size() * sizeof(double),
-                                       "double", { nv, 3 }, binary);
+            jdata vert = jdata::object(), face = jdata::object();
+            vert["_DataInfo_"] = jdata::object({ { "MetaData", md } });
+            vert["Data"] = nd_view(ns.nodes, { nv, 3 });
             vert["Properties"] = std::move(props);
-            face["Data"] = ns.tri_link.empty() ? int_array(tri, nf, 3) : json{ { "_DataLink_", ns.tri_link } };
-            gd[ns.name] = json{ { "MeshVertex3", std::move(vert) }, { "MeshTri3", std::move(face) } };
+            face["Data"] = ns.tri_link.empty() ? int_array(std::move(tri), nf, 3) : jdata::object({ { "_DataLink_", ns.tri_link } });
+            gd[ns.name] = jdata::object({ { "MeshVertex3", std::move(vert) }, { "MeshTri3", std::move(face) } });
         }
 
-        obj["GIFTIHeader"] = json{ { "Version", "1.0" }, { "MetaData", json{ { "LengthUnit", "mm" } } } };
+        obj["GIFTIHeader"] = jdata::object({ { "Version", "1.0" }, { "MetaData", jdata::object({ { "LengthUnit", "mm" } }) } });
         obj["GIFTIData"] = std::move(gd);
     }
 
@@ -208,14 +186,14 @@ std::vector<std::string>& jmesh_flags() {
     return flags;
 }
 
-json data_info() {
-    json d = json{
+jdata data_info() {
+    jdata d = jdata::object({
         { "JMeshVersion", "0.5" },
         { "Comment", "generated by v2mesh" }
-    };
+    });
 
     if (!jmesh_flags().empty()) {
-        d["CommandFlags"] = jmesh_flags();
+        d["CommandFlags"] = jdata::list(jmesh_flags());
     }
 
     return d;
@@ -228,22 +206,15 @@ void set_jmesh_flags(const std::vector<std::string>& flags) {
 }
 
 void write_jmesh(const std::string& path, const Mesh& mesh, bool binary) {
-    json root = json::object();
+    jdata root = jdata::object();
     root["_DataInfo_"] = data_info();
-    json m = mesh_to_json(mesh, binary);
+    const jdata m = mesh_to_json(mesh);
 
-    for (auto& el : m.items()) {   // MeshNode + MeshElem / MeshSurf + node attributes
-        root[el.key()] = el.value();
+    for (const auto& kv : m.members()) {   // MeshNode + MeshElem / MeshSurf + node attributes
+        root[kv.first] = kv.second;
     }
 
-    if (binary) {
-        std::vector<uint8_t> bj;
-        json::to_bjdata(root, bj, /*use_size=*/true, /*use_type=*/true);
-        write_bytes(path, bj.data(), bj.size());
-    } else {
-        std::string txt = root.dump();
-        write_bytes(path, reinterpret_cast<const uint8_t*>(txt.data()), txt.size());
-    }
+    write_root(path, root, binary);
 }
 
 bool write_jmesh_auto(const std::string& path, const Mesh& mesh) {
@@ -255,23 +226,16 @@ bool write_jmesh_auto(const std::string& path, const Mesh& mesh) {
 void write_jmesh_shells(const std::string& path,
                         const std::vector<std::pair<std::string, Mesh>>& shells,
                         bool binary) {
-    json root = json::object();
+    jdata root = jdata::object();
     root["_DataInfo_"] = data_info();
 
     // Each shell mesh is stored under a JSON key named by its tissue, e.g.
     //   { "scalp": {MeshNode, MeshSurf}, "skull": {MeshNode, MeshSurf}, ... }
     for (const auto& kv : shells) {
-        root[kv.first] = mesh_to_json(kv.second, binary);
+        root[kv.first] = mesh_to_json(kv.second);
     }
 
-    if (binary) {
-        std::vector<uint8_t> bj;
-        json::to_bjdata(root, bj, /*use_size=*/true, /*use_type=*/true);
-        write_bytes(path, bj.data(), bj.size());
-    } else {
-        std::string txt = root.dump();
-        write_bytes(path, reinterpret_cast<const uint8_t*>(txt.data()), txt.size());
-    }
+    write_root(path, root, binary);
 }
 
 bool write_jmesh_shells_auto(const std::string& path,

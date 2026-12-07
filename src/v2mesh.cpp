@@ -28,6 +28,7 @@
 #include "v2m_tpm.h"
 #include "v2m_shapes.h"
 #include "v2m_volume.h"
+#include "jdai_opt.h"
 
 namespace {
 
@@ -284,9 +285,12 @@ void usage(const char* exe) {
                  "  --repair N       max restricted-Delaunay repair rounds (default 6)\n"
                  "  --dump-grid F    write labels / h / grade to a BJData .bnii (debug)\n"
                  "  --dump-nodes F   write the relaxed nodes (+label, type) to BJData (debug)\n"
+                 "  --jdata 'k=v,..' JData encoding of the .jmsh/.bmsh (and --dump-grid) output:\n"
+                 "%s"
+                 "                   meshes: zlib, level 1 by default; --dump-grid labels: slabelac\n"
                  "  -v               progress\n"
                  "  --version        print the version\n"
-                 "shapes:", exe);
+                 "shapes:", exe, jdopt::help(std::string(19, ' ')).c_str());
 
     for (const std::string& s : tn::shape_names()) {
         std::fprintf(stderr, " %s", s.c_str());
@@ -339,6 +343,14 @@ int parse_args(int argc, char** argv, Config& cfg) {
             cfg.o.dump_grid = next();
         } else if (a == "--dump-nodes") {
             cfg.o.dump_nodes = next();
+        } else if (a == "--jdata") {
+            const std::string spec = next();
+
+            if (!jdopt::parse(jdopt::global(), spec)) {
+                std::fprintf(stderr, "v2mesh: --jdata needs key=val settings: zip, level, thread, chunk, index, const,\n"
+                             "shuffle, min, align (got '%s')\n", spec.c_str());
+                return 2;
+            }
         } else if (a == "--nseed") {
             cfg.o.relax.nseed = std::atoi(next());
         } else if (a == "--iters") {

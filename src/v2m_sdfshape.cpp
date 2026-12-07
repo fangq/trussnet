@@ -19,7 +19,7 @@
 #include <sstream>
 #include <stdexcept>
 
-#include "nlohmann/json.hpp"
+#include "jdai/jdai.hpp"   // JSON (jdai)
 
 namespace tn {
 
@@ -39,7 +39,7 @@ using namespace sdf_host;
 
 namespace {
 
-using ojson = nlohmann::ordered_json;
+using ojson = neurojson::jdata;   // (members keep their order)
 const double kInf = std::numeric_limits<double>::infinity();
 
 // a CSG tree node
@@ -1545,7 +1545,7 @@ ShapeScene load_shapes(const std::string& path_or_text, bool clip_default, const
     ojson root;
 
     try {
-        root = ojson::parse(text);
+        root = jdai::parse_json(text);   // (plain JSON: the shape keys are not JData annotations)
     } catch (const std::exception& e) {
         throw std::runtime_error(std::string("shapes: not valid JSON (") + e.what() + ")");
     }

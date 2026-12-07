@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-#include "nlohmann/json.hpp"
+#include "jdai_opt.h"   // jdai: BJData, JData arrays and codecs (--jdata)
 #include "v2m_modes.h"
 #include "v2m_sdfshape.h"
 #ifdef V2M_HAS_OPENCL
@@ -36,34 +36,45 @@ double ms_since(clk::time_point a) {
     return std::chrono::duration<double, std::milli>(clk::now() - a).count();
 }
 
-// a minimal JNIfTI (BJData) volume writer for debugging: labels, h, grade
-nlohmann::json grid_array(const Grid& g, const char* type, const nlohmann::json& data) {
-    return nlohmann::json{ { "_ArrayType_", type }, { "_ArraySize_", { g.nz, g.ny, g.nx } }, { "_ArrayData_", data } };
+// a minimal JNIfTI (BJData) volume writer for debugging: labels, h, grade -- each a
+// [nz][ny][nx] array (x fastest), compressed as --jdata says: by default the labels
+// with slabelac (label volumes), the others with zlib
+template <typename T>
+neurojson::jdata grid_array(const Grid& g, const std::vector<T>& data, const std::string& zip) {
+    const std::vector<std::uint64_t> dims = { static_cast<std::uint64_t>(g.nz), static_cast<std::uint64_t>(g.ny),
+                                              static_cast<std::uint64_t>(g.nx)
+                                            };
+    const jdai::SaveOptions o = jdopt::save_options(zip);
+    return jdai::jdata_encode(jdai::wrap(const_cast<T*>(data.data()), dims), o.jdata);
 }
 
 void dump_grid(const std::string& path, const LabelVolume& lv, const Grid& g) {
-    using nlohmann::json;
-    json j;
-    j["NIFTIHeader"] = { { "Dim", { g.nx, g.ny, g.nz } }, { "VoxelSize", { g.vs[0], g.vs[1], g.vs[2] } },
-        { "hmin", g.hmin }, { "hmax", g.hmax }
-    };
-    j["Labels"] = grid_array(g, "uint16", lv.data);
-    j["Size"] = grid_array(g, "single", g.h);
-    j["Grade"] = grid_array(g, "uint8", g.grade);
-    std::vector<std::uint8_t> out = json::to_bjdata(j, true, true);
-    std::ofstream f(path, std::ios::binary);
-    f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    using neurojson::jdata;
+    jdata j = jdata::object();
+    j["NIFTIHeader"] = jdata::object({ { "Dim", jdata::array({ g.nx, g.ny, g.nz }) },
+        { "VoxelSize", jdata::array({ g.vs[0], g.vs[1], g.vs[2] }) }, { "hmin", g.hmin }, { "hmax", g.hmax }
+    });
+    j["Labels"] = grid_array(g, lv.data, "slabelac");
+    j["Size"] = grid_array(g, g.h, "zlib");
+    j["Grade"] = grid_array(g, g.grade, "zlib");
+    jdai::SaveOptions o = jdopt::save_options("");
+    o.format = jdai::Format::BJData;
+    jdai::save(path, j, o);
 }
 
 // debug dump: one JSON header line {name: [dtype, shape, byte offset]}, then the
 // raw little-endian arrays (read with tools/v2mview.py)
 void dump_nodes(const std::string& path, const Nodes& nd) {
-    using nlohmann::json;
+    using neurojson::jdata;
     const int n = static_cast<int>(nd.size());
     const size_t oP = 0, oL = oP + nd.P.size() * 4, oT = oL + nd.lab.size() * 2, oQ = oT + nd.typ.size();
-    json j = { { "P", { "float32", { n, 3 }, oP } }, { "Label", { "uint16", { n }, oL } },
-        { "Type", { "uint8", { n }, oT } }, { "Partner", { "uint16", { n, 2 }, oQ } }
+    auto entry = [](const char* type, jdata shape, size_t off) {
+        return jdata::array({ type, shape, static_cast<std::uint64_t>(off) });
     };
+    jdata j = jdata::object({ { "P", entry("float32", jdata::array({ n, 3 }), oP) },
+        { "Label", entry("uint16", jdata::array({ n }), oL) }, { "Type", entry("uint8", jdata::array({ n }), oT) },
+        { "Partner", entry("uint16", jdata::array({ n, 2 }), oQ) }
+    });
     std::ofstream f(path, std::ios::binary);
     f << j.dump() << "\n";
     f.write(reinterpret_cast<const char*>(nd.P.data()), static_cast<std::streamsize>(nd.P.size() * 4));

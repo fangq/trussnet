@@ -2,8 +2,8 @@
 //
 // v2mesh -- Copyright (C) 2026  Qianqian Fang <q.fang at neu.edu>
 //
-// v2m_tpm.cpp -- see v2m_tpm.h. The JNIfTI part follows gpu_brain2mesh's b2m_tpm
-// (JData annotated arrays, zlib / base64 through zlibmt.h); the NIfTI-1 part reads a
+// v2m_tpm.cpp -- see v2m_tpm.h. The JNIfTI part reads the file with jdai (JData
+// annotated arrays of any codec it has, byte-shuffled or chunked); the NIfTI-1 part reads a
 // 4-D .nii[.gz] directly (the siamize reader is 3-D only). The volume stays in
 // its file's voxel order; the affine maps it to world coordinates.
 
@@ -21,15 +21,14 @@
 #include <string>
 #include <vector>
 
-#include "nlohmann/json.hpp"
+#include "jdai_opt.h"   // jdai: JSON / BJData, the JData annotations, gzip
 #include "siam.h"   // SIAM18_TO_SPM6
-#include "zlibmt.h"   // zlib / gzip (multithreaded) + base64: mimamo
 
 namespace tn {
 
 namespace {
 
-using json = nlohmann::json;
+using neurojson::jdata;
 
 std::vector<uint8_t> slurp(const std::string& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -62,86 +61,27 @@ std::string lower(std::string s) {
     return s;
 }
 
-// a numeric JNIfTI field, plain (nested) array or a JData annotated array
-std::vector<double> numbers(const json& v) {
+// a numeric JNIfTI field: a (nested) list, or an N-D array as jdai decodes annotated
+// and typed arrays (row-major)
+std::vector<double> numbers(const jdata& v) {
     std::vector<double> out;
 
-    if (v.is_array()) {
-        for (const json& e : v) {
+    if (v.is_ndarray()) {
+        const jdai::NDArray a = v.nd().to_order(jdai::Order::RowMajor);
+
+        for (std::uint64_t k = 0; k < a.numel(); ++k) {
+            out.push_back(a.get(a.complex ? 2 * k : k));
+        }
+    } else if (v.is_array()) {
+        for (const jdata& e : v) {
             const std::vector<double> sub = numbers(e);
             out.insert(out.end(), sub.begin(), sub.end());
         }
     } else if (v.is_number()) {
-        out.push_back(v.get<double>());
-    } else if (v.is_object() && v.contains("_ArrayData_") && v["_ArrayData_"].is_array()) {
-        out = numbers(v["_ArrayData_"]);
+        out.push_back(v.as_double());
     }
 
     return out;
-}
-
-// the bytes of a JData byte payload: base64 text, binary, or a list of numbers
-std::vector<uint8_t> payload_bytes(const json& z) {
-    std::vector<uint8_t> b;
-
-    if (z.is_string()) {
-        const std::string s = z.get<std::string>();
-        b = zlibmt::base64_decode(s.data(), s.size());
-    } else if (z.is_binary()) {
-        b.assign(z.get_binary().begin(), z.get_binary().end());
-    } else if (z.is_array()) {
-        b.reserve(z.size());
-
-        for (const json& e : z) {
-            b.push_back(static_cast<uint8_t>(e.get<int>()));
-        }
-    }
-
-    return b;
-}
-
-// the bytes of a JData annotated array (zlib / base64 / raw binary / number list)
-// (pay: the payload bytes in place, found by find_bj_payload -- then the key's
-// value is the emptied array; nexp > 0: the decoded size expected)
-std::vector<uint8_t> array_bytes(const json& a, const uint8_t* pay = nullptr, size_t npay = 0, size_t nexp = 0) {
-    if (a.contains("_ArrayZipData_")) {
-        const std::string zt = a.value("_ArrayZipType_", std::string("zlib"));
-
-        if (zt != "zlib" && zt != "gzip") {
-            throw std::runtime_error("unsupported _ArrayZipType_ " + zt);
-        }
-
-        std::vector<uint8_t> zb;
-
-        if (!pay) {
-            zb = payload_bytes(a["_ArrayZipData_"]);
-            pay = zb.data();
-            npay = zb.size();
-        }
-
-        return zt == "gzip" ? zlibmt::gzip_decompress(pay, npay, nexp) : zlibmt::zlib_decompress(pay, npay, nexp);
-    }
-
-    if (pay && a.contains("_ArrayData_")) {
-        return std::vector<uint8_t>(pay, pay + npay);
-    }
-
-    if (a.contains("_ArrayData_")) {
-        const json& d = a["_ArrayData_"];
-
-        if (d.is_binary()) {
-            return std::vector<uint8_t>(d.get_binary().begin(), d.get_binary().end());
-        }
-
-        if (d.is_array()) {   // plain numbers: re-encode as doubles
-            std::vector<double> v = numbers(d);
-            std::vector<uint8_t> b(v.size() * 8);
-            std::memcpy(b.data(), v.data(), b.size());
-            return b;
-        }
-    }
-
-    throw std::runtime_error("NIFTIData: no _ArrayZipData_ / _ArrayData_");
 }
 
 // element i of a typed buffer as float
@@ -197,17 +137,6 @@ struct Typed {
 
 const int kElemSize[8] = { 4, 8, 1, 1, 2, 2, 4, 4 };
 
-int jdata_type(const std::string& t) {
-    const char* names[8] = { "single", "double", "uint8", "int8", "uint16", "int16", "uint32", "int32" };
-
-    for (int i = 0; i < 8; ++i)
-        if (t == names[i]) {
-            return i;
-        }
-
-    throw std::runtime_error("unsupported _ArrayType_ " + t);
-}
-
 void voxelsize_from_affine(Tpm& t) {
     for (int c = 0; c < 3; ++c) {
         const double n = std::sqrt(t.affine[c] * t.affine[c] + t.affine[4 + c] * t.affine[4 + c] +
@@ -219,246 +148,60 @@ void voxelsize_from_affine(Tpm& t) {
     }
 }
 
-// A SAX DOM builder for BJData that stores the (huge) uint8 arrays of the
-// _ArrayZipData_ / _ArrayData_ keys as one json binary instead of one json node
-// per byte (json::from_bjdata took 6 GB for a 127 MB TPM).
-class LeanDom {
-  public:
-    json root;
+// channel-major, x fastest (as Tpm) from [X][Y][Z][C] row-major (channel fastest), scaled
+template <typename T>
+void unpack_tpm(const T* src, Tpm& t, float slope, float inter) {
+    const size_t nv = t.nv();
+    #pragma omp parallel for schedule(static)
 
-    bool null() {
-        return put(json(nullptr));
-    }
-    bool boolean(bool v) {
-        return put(json(v));
-    }
-    bool number_integer(json::number_integer_t v) {
-        return cap_ ? byte(static_cast<int64_t>(v)) : put(json(v));
-    }
-    bool number_unsigned(json::number_unsigned_t v) {
-        return cap_ ? byte(static_cast<int64_t>(v)) : put(json(v));
-    }
-    bool number_float(json::number_float_t v, const std::string&) {
-        if (cap_) {   // not bytes after all: give up capturing
-            spill();
-        }
+    for (int x = 0; x < t.nx; ++x)
+        for (int y = 0; y < t.ny; ++y)
+            for (int z = 0; z < t.nz; ++z) {
+                const size_t i = ((static_cast<size_t>(x) * t.ny + y) * t.nz + z) * t.C;
+                const size_t o = (static_cast<size_t>(z) * t.ny + y) * t.nx + x;
 
-        return put(json(v));
-    }
-    bool string(std::string& v) {
-        return put(json(std::move(v)));
-    }
-    bool binary(json::binary_t& v) {
-        return put(json::binary(std::vector<std::uint8_t>(v.begin(), v.end())));
-    }
-    bool start_object(std::size_t) {
-        return open(json::object());
-    }
-    bool key(std::string& k) {
-        key_ = k;
-        return true;
-    }
-    bool end_object() {
-        return close();
-    }
-    bool start_array(std::size_t) {
-        if (!cap_ && (key_ == "_ArrayZipData_" || key_ == "_ArrayData_") && !stack_.empty() &&
-                stack_.back()->is_object()) {
-            cap_ = true;
-            depth_ = 0;
-            bytes_.clear();
-            ckey_ = key_;
-            return true;
-        }
-
-        if (cap_) {   // nested: not a flat byte array
-            spill();
-        }
-
-        return open(json::array());
-    }
-    bool end_array() {
-        if (cap_ && depth_ == 0) {
-            cap_ = false;
-            key_ = ckey_;
-            return put(json::binary(std::move(bytes_)));
-        }
-
-        return close();
-    }
-    bool parse_error(std::size_t pos, const std::string&, const nlohmann::detail::exception& e) {
-        throw std::runtime_error("BJData parse error at byte " + std::to_string(pos) + ": " + e.what());
-    }
-
-  private:
-    std::vector<json*> stack_;
-    std::string key_, ckey_;
-    bool cap_ = false;
-    int depth_ = 0;
-    std::vector<uint8_t> bytes_;
-
-    bool byte(int64_t v) {
-        if (v < 0 || v > 255) {
-            spill();
-            return put(json(v));
-        }
-
-        bytes_.push_back(static_cast<uint8_t>(v));
-        return true;
-    }
-    // a captured array that is not bytes: replay it as an ordinary json array
-    void spill() {
-        cap_ = false;
-        key_ = ckey_;
-        json a = json::array();
-
-        for (uint8_t b : bytes_) {
-            a.push_back(b);
-        }
-
-        bytes_.clear();
-        open(std::move(a));
-    }
-    bool put(json v) {
-        if (stack_.empty()) {
-            root = std::move(v);
-            return true;
-        }
-
-        json& top = *stack_.back();
-
-        if (top.is_object()) {
-            top[key_] = std::move(v);
-        } else {
-            top.push_back(std::move(v));
-        }
-
-        return true;
-    }
-    bool open(json v) {
-        if (stack_.empty()) {
-            root = std::move(v);
-            stack_.push_back(&root);
-            return true;
-        }
-
-        json& top = *stack_.back();
-
-        if (top.is_object()) {
-            top[key_] = std::move(v);
-            stack_.push_back(&top[key_]);
-        } else {
-            top.push_back(std::move(v));
-            stack_.push_back(&top.back());
-        }
-
-        return true;
-    }
-    bool close() {
-        stack_.pop_back();
-        return true;
-    }
-};
-
-// The voxel payload of a BJData JNIfTI, located in the raw bytes: the value of
-// the first _ArrayZipData_ / _ArrayData_ key that is a strongly-typed uint8 array
-// ([$U#<count> then the bytes). The SAX parse would otherwise take one callback
-// per payload byte (5.5 s for a 1.1 GB TPM); instead the small JSON around it is
-// parsed with the array emptied, and the bytes are used in place.
-struct BjPayload {
-    size_t at = 0;    // the '[' of the array
-    size_t off = 0;   // its first byte
-    size_t len = 0;   // its byte count
-};
-
-bool find_bj_payload(const uint8_t* b, size_t n, BjPayload& p) {
-    static const char* keys[2] = { "_ArrayZipData_", "_ArrayData_" };
-
-    for (const char* key : keys) {
-        const size_t kl = std::strlen(key);
-
-        for (size_t k = 2; k + kl + 6 <= n; ++k) {
-            if (b[k] != '_' || std::memcmp(b + k, key, kl) != 0 || b[k - 1] != kl || (b[k - 2] != 'i' && b[k - 2] != 'U')) {
-                continue;
+                for (int c = 0; c < t.C; ++c) {
+                    t.p[c * nv + o] = static_cast<float>(src[i + c]) * slope + inter;
+                }
             }
-
-            size_t q = k + kl;
-
-            if (b[q] != '[' || b[q + 1] != '$' || b[q + 2] != 'U' || b[q + 3] != '#') {
-                continue;
-            }
-
-            const uint8_t m = b[q + 4];
-            const int w = m == 'i' || m == 'U' ? 1 : m == 'I' || m == 'u' ? 2 : m == 'l' || m == 'm' ? 4 : m == 'L' || m == 'M' ? 8 : 0;
-
-            if (w == 0 || q + 5 + w > n) {
-                continue;
-            }
-
-            uint64_t c = 0;
-            std::memcpy(&c, b + q + 5, static_cast<size_t>(w));   // (little-endian, as BJData)
-
-            if ((m == 'i' && (c & 0x80)) || (m == 'I' && (c & 0x8000)) || (m == 'l' && (c & 0x80000000u))) {
-                continue;   // (a negative count)
-            }
-
-            p.at = q;
-            p.off = q + 5 + static_cast<size_t>(w);
-            p.len = static_cast<size_t>(c);
-            return true;
-        }
-    }
-
-    return false;
 }
 
-// parse the BJData around the payload (b[0, p.at) + "[]" + tail): its array empty
-json parse_bj_around(const uint8_t* b, const BjPayload& p, const uint8_t* tail, size_t ntail) {
-    std::vector<uint8_t> small(b, b + p.at);
-    small.push_back('[');
-    small.push_back(']');
-    small.insert(small.end(), tail, tail + ntail);
-    LeanDom dom;
-    json::sax_parse(small.begin(), small.end(), &dom, nlohmann::detail::input_format_t::bjdata);
-    return std::move(dom.root);
-}
+// the JNIfTI file, read and decoded by jdai (NIFTIData an N-D array; LoadOptions::keys:
+// only these top-level members)
+jdata read_jnifti(const std::string& path, const std::vector<std::string>& keys = std::vector<std::string>()) {
+    jdai::LoadOptions lo;
+    lo.json.numeric_arrays = true;   // (nested numeric lists: N-D arrays, as annotated ones decode)
+    lo.keys = keys;
+    jdopt::apply_threads();
+    jdata root = jdai::load(path, lo);
 
-Tpm load_jnifti(const std::string& path) {
-    const std::vector<uint8_t> bytes = slurp(path);
-    const bool bin = ends_with(lower(path), ".bnii");
-    json root;
-
-    BjPayload pay;
-    const bool inplace = bin && find_bj_payload(bytes.data(), bytes.size(), pay) && pay.off + pay.len <= bytes.size();
-
-    if (inplace) {
-        root = parse_bj_around(bytes.data(), pay, bytes.data() + pay.off + pay.len, bytes.size() - pay.off - pay.len);
-    } else if (bin) {
-        LeanDom dom;
-        json::sax_parse(bytes.begin(), bytes.end(), &dom, nlohmann::detail::input_format_t::bjdata);
-        root = std::move(dom.root);
-    } else {
-        root = json::parse(bytes.begin(), bytes.end());
-    }
-
-    if (!root.contains("NIFTIHeader") || !root.contains("NIFTIData")) {
+    if (!root.is_object() || !root.contains("NIFTIHeader") || (keys.empty() && !root.contains("NIFTIData"))) {
         throw std::runtime_error("not a JNIfTI file (no NIFTIHeader / NIFTIData): " + path);
     }
 
-    const json& hdr = root["NIFTIHeader"];
-    const json& nd = root["NIFTIData"];
-    std::vector<double> dim = nd.is_object() && nd.contains("_ArraySize_") ? numbers(nd["_ArraySize_"])
-                              : numbers(hdr.at("Dim"));
+    return root;
+}
 
-    if (dim.size() != 4 || dim[3] < 2) {
+Tpm load_jnifti(const std::string& path) {
+    const jdata root = read_jnifti(path);
+    const jdata& hdr = root["NIFTIHeader"];
+    const jdata& nd = root["NIFTIData"];
+
+    if (!nd.is_ndarray() || nd.nd().complex) {
+        throw std::runtime_error("NIFTIData: not a real numeric array in " + path);
+    }
+
+    const jdai::NDArray a = nd.nd().to_order(jdai::Order::RowMajor);   // [X][Y][Z][C]
+
+    if (a.dims.size() != 4 || a.dims[3] < 2) {
         throw std::invalid_argument("not a 4-D TPM");
     }
 
     Tpm t;
-    t.nx = static_cast<int>(dim[0]);
-    t.ny = static_cast<int>(dim[1]);
-    t.nz = static_cast<int>(dim[2]);
-    t.C = static_cast<int>(dim[3]);
+    t.nx = static_cast<int>(a.dims[0]);
+    t.ny = static_cast<int>(a.dims[1]);
+    t.nz = static_cast<int>(a.dims[2]);
+    t.C = static_cast<int>(a.dims[3]);
 
     if (hdr.contains("VoxelSize")) {
         const std::vector<double> vs = numbers(hdr["VoxelSize"]);
@@ -486,55 +229,23 @@ Tpm load_jnifti(const std::string& path) {
 
     // channel names: NIFTIHeader._DataInfo_.LabelTable {"0": {"Label": ...}, ...}
     t.names.assign(t.C, "");
+    const jdata* info = hdr.find("_DataInfo_");
+    const jdata* lt = info && info->is_object() ? info->find("LabelTable") : nullptr;
 
-    if (hdr.contains("_DataInfo_") && hdr["_DataInfo_"].contains("LabelTable")) {
-        for (auto it = hdr["_DataInfo_"]["LabelTable"].begin(); it != hdr["_DataInfo_"]["LabelTable"].end(); ++it) {
-            const int c = std::atoi(it.key().c_str());
+    if (lt && lt->is_object()) {
+        for (const auto& kv : lt->members()) {
+            const int c = std::atoi(kv.first.c_str());
 
-            if (c >= 0 && c < t.C && it.value().is_object() && it.value().contains("Label")) {
-                t.names[c] = it.value()["Label"].get<std::string>();
+            if (c >= 0 && c < t.C && kv.second.is_object() && kv.second.contains("Label") && kv.second["Label"].is_string()) {
+                t.names[c] = kv.second["Label"].str();
             }
         }
-    }
-
-    const int code = jdata_type(nd.value("_ArrayType_", std::string("single")));
-    const size_t nexp = t.nv() * t.C * kElemSize[code];
-    std::vector<uint8_t> raw = inplace ? array_bytes(nd, bytes.data() + pay.off, pay.len, nexp) : array_bytes(nd);
-    const int use = nd.contains("_ArrayZipData_") || (nd.contains("_ArrayData_") && nd["_ArrayData_"].is_binary())
-                    ? code : 1;
-    const size_t nv = t.nv(), ne = nv * t.C;
-
-    if (raw.size() != ne * kElemSize[use]) {
-        throw std::runtime_error("NIFTIData: decoded size mismatch in " + path);
-    }
-
-    // JData _ArrayShuffle_ = element size: the bytes were regrouped by byte plane
-    // before compression (siamize --shuffle); put each element back together
-    const int esz = kElemSize[use];
-    const int shuf = nd.contains("_ArrayShuffle_") && nd["_ArrayShuffle_"].is_number_integer()
-                     ? nd["_ArrayShuffle_"].get<int>() : 0;
-
-    if (shuf > 1) {
-        if (shuf != esz) {
-            throw std::runtime_error("NIFTIData: _ArrayShuffle_ " + std::to_string(shuf) +
-                                     " does not match the element size in " + path);
-        }
-
-        std::vector<uint8_t> un(raw.size());
-        #pragma omp parallel for schedule(static)
-
-        for (int64_t i = 0; i < static_cast<int64_t>(ne); ++i)
-            for (int k = 0; k < esz; ++k) {
-                un[i * esz + k] = raw[static_cast<size_t>(k) * ne + i];
-            }
-
-        raw.swap(un);
     }
 
     // a quantized TPM (siamize --tpm-bits 16 / 8: uint16 / uint8) stores p = q *
     // ScaleSlope + ScaleOffset, the JNIfTI names of NIfTI's scl_slope / scl_inter
     auto hnum = [&](const char* k, double dflt) {
-        return hdr.contains(k) && hdr[k].is_number() ? hdr[k].get<double>() : dflt;
+        return hdr.contains(k) && hdr[k].is_number() ? hdr[k].as_double() : dflt;
     };
     float slope = static_cast<float>(hnum("ScaleSlope", 1.0));
     float inter = static_cast<float>(hnum("ScaleOffset", 0.0));
@@ -548,21 +259,46 @@ Tpm load_jnifti(const std::string& path) {
         inter = 0.0f;
     }
 
-    // [X][Y][Z][C] row-major (channel fastest) -> channel-major, x fastest
-    const Typed src{ raw.data(), use };
-    t.p.resize(ne);
-    #pragma omp parallel for schedule(static)
+    t.p.resize(t.nv() * t.C);
 
-    for (int x = 0; x < t.nx; ++x)
-        for (int y = 0; y < t.ny; ++y)
-            for (int z = 0; z < t.nz; ++z) {
-                const size_t i = ((static_cast<size_t>(x) * t.ny + y) * t.nz + z) * t.C;
-                const size_t o = (static_cast<size_t>(z) * t.ny + y) * t.nx + x;
+    switch (a.dtype) {
+        case jdai::DType::Single:
+            unpack_tpm(a.data<float>(), t, slope, inter);
+            break;
 
-                for (int c = 0; c < t.C; ++c) {
-                    t.p[c * nv + o] = src.at(i + c) * slope + inter;
-                }
-            }
+        case jdai::DType::Double:
+            unpack_tpm(a.data<double>(), t, slope, inter);
+            break;
+
+        case jdai::DType::UInt8:
+        case jdai::DType::Bool:
+        case jdai::DType::Byte:
+            unpack_tpm(a.data<uint8_t>(), t, slope, inter);
+            break;
+
+        case jdai::DType::Int8:
+            unpack_tpm(a.data<int8_t>(), t, slope, inter);
+            break;
+
+        case jdai::DType::UInt16:
+            unpack_tpm(a.data<uint16_t>(), t, slope, inter);
+            break;
+
+        case jdai::DType::Int16:
+            unpack_tpm(a.data<int16_t>(), t, slope, inter);
+            break;
+
+        case jdai::DType::UInt32:
+            unpack_tpm(a.data<uint32_t>(), t, slope, inter);
+            break;
+
+        case jdai::DType::Int32:
+            unpack_tpm(a.data<int32_t>(), t, slope, inter);
+            break;
+
+        default:
+            throw std::runtime_error(std::string("unsupported _ArrayType_ ") + jdai::dtype_name(a.dtype) + " in " + path);
+    }
 
     return t;
 }
@@ -571,7 +307,7 @@ Tpm load_nifti(const std::string& path) {
     std::vector<uint8_t> b = slurp(path);
 
     if (b.size() >= 2 && b[0] == 0x1F && b[1] == 0x8B) {
-        b = zlibmt::gzip_decompress(b.data(), b.size());
+        b = jdai::codec::gzip_decompress(b.data(), b.size());
     }
 
     if (b.size() < 352) {
@@ -883,7 +619,7 @@ bool is_tpm_file(const std::string& path) {
             std::vector<uint8_t> b = slurp(path);   // (a .nii.gz is inflated: header at the front)
 
             if (b.size() >= 2 && b[0] == 0x1F && b[1] == 0x8B) {
-                b = zlibmt::gzip_decompress(b.data(), b.size());
+                b = jdai::codec::gzip_decompress(b.data(), b.size());
             }
 
             int16_t d0 = 0, d4 = 0;
@@ -896,36 +632,9 @@ bool is_tpm_file(const std::string& path) {
             return d0 == 4 && d4 > 1;
         }
 
-        if (ends_with(p, ".bnii")) {
-            // the header and whatever follows the payload, not the payload itself
-            // (a full parse took 5.5 s for a 1.1 GB TPM)
-            json root;
-            std::ifstream f(path, std::ios::binary | std::ios::ate);
-            const size_t fsz = f ? static_cast<size_t>(f.tellg()) : 0;
-            std::vector<uint8_t> head(std::min<size_t>(fsz, size_t(1) << 20));
-            f.seekg(0);
-            BjPayload pay;
-
-            if (f && f.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size())) &&
-                    find_bj_payload(head.data(), head.size(), pay) && pay.off + pay.len <= fsz) {
-                std::vector<uint8_t> tail(fsz - pay.off - pay.len);
-                f.seekg(static_cast<std::streamoff>(pay.off + pay.len));
-
-                if (!tail.empty() && !f.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(tail.size()))) {
-                    return false;
-                }
-
-                root = parse_bj_around(head.data(), pay, tail.data(), tail.size());
-            } else {
-                LeanDom dom;
-                const std::vector<uint8_t> bytes = slurp(path);
-                json::sax_parse(bytes.begin(), bytes.end(), &dom, nlohmann::detail::input_format_t::bjdata);
-                root = std::move(dom.root);
-            }
-
-            const json& nd = root.at("NIFTIData");
-            const std::vector<double> dim = nd.is_object() && nd.contains("_ArraySize_") ? numbers(nd["_ArraySize_"])
-                                            : numbers(root.at("NIFTIHeader").at("Dim"));
+        if (ends_with(p, ".bnii")) {   // the header alone (jdai reads the rest without decoding it)
+            const jdata root = read_jnifti(path, std::vector<std::string>(1, "NIFTIHeader"));
+            const std::vector<double> dim = numbers(root["NIFTIHeader"].at("Dim"));
             return dim.size() == 4 && dim[3] > 1;
         }
     } catch (const std::exception&) {
